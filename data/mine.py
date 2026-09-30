@@ -38,7 +38,9 @@ DEFAULT_REPOS = [
     "https://github.com/httpie/cli.git",
 ]
 
-SEP = "\x00"
+# ASCII unit separator, not NUL: CreateProcess on Windows rejects null bytes in
+# a command line, and this string is passed straight through to git.
+SEP = "\x1f"
 MAX_FILE_LINES = 400
 MAX_FILE_BYTES = 20000
 
@@ -61,7 +63,7 @@ def clone(url: str, workdir: Path, *, depth: int = 0) -> Path | None:
     if (dest / ".git").exists():
         print(f"  already present: {name}")
         return dest
-    args = ["clone", "--quiet", "--no-tags"]
+    args = ["git", "clone", "--quiet", "--no-tags"]
     if depth:
         args += ["--depth", str(depth)]
     args += [url, str(dest)]
@@ -79,7 +81,7 @@ def clone(url: str, workdir: Path, *, depth: int = 0) -> Path | None:
 
 
 def list_commits(repo: Path, limit: int) -> list[tuple[str, str]]:
-    rc, out = git(repo, "log", "--no-merges", f"-{limit}", f"--format=%H{SEP}%s", timeout=300)
+    rc, out = git(repo, "log", "--no-merges", f"-{limit}", "--format=%H%x1f%s", timeout=300)
     if rc != 0:
         return []
     rows: list[tuple[str, str]] = []

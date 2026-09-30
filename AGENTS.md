@@ -243,6 +243,62 @@ project** — it is the entire justification for the data pipeline.
 4 threads, 656 MB Q4_K_M: ~19 tok/s prefill, ~15 tok/s raw generation, ~5–10
 tok/s with a grammar active on structured output. Good enough to iterate against.
 
+**Do not run the miner and `llama-server` at the same time on this box.** The box
+has 2 physical cores; the miner saturates them with git subprocesses and inference
+requests then time out. Sequence them. Lower `--workers` to 4 or less.
+
+### 5.6 NEGATIVE RESULT: 92% of mined commit messages are unusable as intents
+
+Measured on 133 examples from `pallets/itsdangerous`, using the scorer in
+`semllm/intents.py`:
+
+| | |
+|---|---|
+| Intents already specific enough to learn from | **11 (8%)** |
+| Vague | **122 (92%)** |
+| Recoverable by structural derivation alone | 75 (56%), and often clunky |
+
+Examples of the failure, verbatim from real history:
+
+| Commit message | Structural fallback | Verdict |
+|---|---|---|
+| `Fix pyright findings` | `Rewrite \`TimestampSigner\`.` | neither says *what* changed |
+| `Update dev dependencies` | `Rewrite \`TimestampSigner\`.` | nonsense |
+| `Improve generic typing further` | `Rewrite \`loads\`, \`_CompactJSON\`s.` | grammatical bug: `` `s` `` |
+
+Commit messages describe **work**, not **edits**. Training on
+description-to-specific-patch pairs teaches the model to *guess*, because many
+patches are consistent with the description and nothing in the input determines
+which. This is the single biggest threat to the project and it is why Phase 1
+below is shaped the way it is.
+
+**What is still excellent: the gold patches themselves.** They are real
+before/after pairs with correct ground-truth ops — op mix 295 replace / 138
+insert / 27 delete, median 179-line files. Keep the patches. Fix only the intents.
+
+### 5.7 The fix: relabel in the reverse direction
+
+Do **not** ask a teacher to write a patch from a vague message. That direction is
+ambiguous (many patches fit the message) and expensive (the teacher emits a full
+code diff).
+
+Instead ask the teacher the *inverse* question, which is well posed by
+construction:
+
+> given this before/after pair, write the one imperative instruction that produces
+> exactly this change
+
+Implemented in `data/relabel.py`. Benefits:
+
+- **Unambiguous** — the patch is given, so the instruction is determined.
+- **Cheap** — the teacher emits one sentence instead of a code diff. This is
+  probably a 10–20x cost reduction per example.
+- **It fixes exactly the 92%** while leaving the good 8% alone or improving them.
+
+The endpoint is any OpenAI-compatible `/v1/chat/completions`, so the pipeline can
+be tested against a local `llama-server` before an API key exists. (A 1B local
+teacher is too weak to actually relabel, but it proves the plumbing.)
+
 ---
 
 ## 6. Roadmap
@@ -274,14 +330,23 @@ Then:
 
 ### Phase 1 — dataset
 
-- Mined examples are the backbone. They are free and ground-truth.
-- Synthetic data (frontier API) fills gaps: intents that are vague in the wild,
-  multi-op edits, refactors that commits do not show. **Needs the user's API key
-  (§8).**
-- High-value idea not yet started: use the API to *rewrite* mined commit messages
-  into clean second-person imperatives ("add retries to fetch_user" rather than
-  "fix the fetch thing again"). Cheap, and likely the single biggest quality win
-  in the whole dataset.
+**The mined patches are the backbone. The intents are the problem.** See §5.6.
+
+1. Run the miner to build a large pool of ground-truth patches. (Running now.)
+2. `data/relabel.py` rewrites every intent in the reverse direction. **This is
+   the critical path and it needs the user's API key** (§8). Use a capable
+   model — a 1B teacher is not good enough to describe changes accurately, which
+   is a separate problem from being able to *write* code.
+3. Keep the 8% already-specific intents as-is; treat them as a sanity check on
+   the relabeler's quality.
+4. `semllm/intents.score_intent` should be re-run over the output. **Target: >90%
+   specific.** If it is not, the relabeling is not working — stop and report
+   rather than training on it.
+5. Synthetic data for cases commits do not cover: multi-op edits, refactors,
+   intents phrased several different ways (paraphrase augmentation, which is the
+   main defence against the overfitting described in Phase 2).
+6. Split train/val **by repo**, never by example. Otherwise the model memorises
+   repositories rather than learning the protocol.
 
 ### Phase 2 — LoRA SFT `[NEEDS GPU]`
 
