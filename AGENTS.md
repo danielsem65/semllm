@@ -299,6 +299,21 @@ The endpoint is any OpenAI-compatible `/v1/chat/completions`, so the pipeline ca
 be tested against a local `llama-server` before an API key exists. (A 1B local
 teacher is too weak to actually relabel, but it proves the plumbing.)
 
+### 5.8 This codebase must stay Python 3.11-compatible
+
+PEP 701 made f-strings much more permissive in 3.12: backslashes are now allowed
+inside the expression part. A construct like
+
+```python
+f'root ::= "<intent>" [^{"\\n"}]{{1,{max_chars}}} "</intent>"'
+```
+
+is a **syntax error on 3.11** and fine on 3.12. It silently passed every local
+test and only surfaced because CI runs a 3.11 matrix leg.
+
+Keep the 3.11 leg in `.github/workflows/ci.yml`. When adding grammar strings, bind
+the escape to a local first (`nl = "\\n"`) rather than inlining it.
+
 ---
 
 ## 6. Roadmap

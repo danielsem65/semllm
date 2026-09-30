@@ -55,9 +55,10 @@ def edits_grammar(max_edits: int = 8, *, allow_empty: bool = False) -> str:
 
 def intent_grammar(max_chars: int = 240) -> str:
     """Grammar for a short one-line natural-language intent."""
+    nl = "\\n"
     return "\n".join(
         [
-            f'root ::= "<intent>" [^{"\\n"}]{{1,{max_chars}}} "</intent>"',
+            f'root ::= "<intent>" [^{nl}]{{1,{max_chars}}} "</intent>"',
         ]
     )
 
