@@ -3,3 +3,6 @@ out/
 __pycache__/
 *.pyc
 .venv/
+bin/
+work/
+*.gguf
