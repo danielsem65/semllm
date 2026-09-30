@@ -132,6 +132,14 @@ def main() -> int:
         return 1
     # Only score examples whose whole file fits the window we are willing to send.
     val = [r for r in val if len(r["before"].splitlines()) <= args.max_lines]
+    # Only score examples the grammar can actually reach. A gold patch with
+    # more ops than --max-edits can never be produced, so including it just
+    # measures the cap, not the model.
+    n_repos_raw = len(val)
+    val = [r for r in val if len(r["edits"]) <= args.max_edits]
+    n_ops_skip = n_repos_raw - len(val)
+    if n_ops_skip:
+        print(f"skipped {n_ops_skip} examples needing more than --max-edits={args.max_edits} ops (unreachable)")
     val = val[: args.n]
     print(f"holdout repo: {holdout}")
     print(f"repos in data: {', '.join(repos)}")

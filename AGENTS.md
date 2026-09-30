@@ -124,9 +124,20 @@ semllm/
 eval/
   test_protocol.py  29 assertions, all passing, no model needed. RUN THIS FIRST.
   smoke.py          End-to-end: engine -> grammar -> parse -> apply -> verify.
+  bench.py          Benchmark vs mined ground truth on a repo-disjoint holdout.
+                    Reports protocol / op / line / exact / syntax / routes.
+                    --intent swaps in relabeled intents. See §5.9.
+  diagnose_empty.py Dumps raw generations for failing examples. This is what
+                    identified degenerate repetition as the dominant failure.
 
 data/
-  mine.py           Git-history miner. NOT YET RUN — see §6.
+  mine.py           Git-history miner. RAN TO COMPLETION: 5861 examples, 8 repos.
+  relabel.py        Reverse-direction teacher relabeler. UNTESTED - needs an
+                    OpenAI-compatible endpoint. See §5.7.
+
+train/
+  sft_lora.py       LoRA SFT. Validated with --dry-run on real data. Cannot run
+                    here (no GPU). Refuses to split within a single repo.
 ```
 
 ---
@@ -228,15 +239,15 @@ wall clock). For a benchmark loop, start one `llama-server` and keep it up.
 ### 5.4 Grammar-constrained decoding works, and that is the good news
 
 Zero-shot, with `edits_grammar()` active, the base model produced perfectly
-formed output every time — valid JSON, one op per line, correct escaping.
+formed output every time on two hand-written examples — valid JSON, one op per
+line, correct escaping.
 
-**Protocol compliance: ~100%. Semantic correctness: 0%.**
+**Those two examples were not a measurement.** The real baseline is in §5.9 and
+it is much worse. Read §5.9 before quoting any compliance number.
 
-Observed failures on the two smoke tasks: inserted a whole function at the wrong
-line instead of editing the signature; inserted a return statement in the wrong
-place instead of replacing a comparison. The format is learnable. The *judgement*
-is what has to be trained. **This is the single most important number in the
-project** — it is the entire justification for the data pipeline.
+The qualitative finding from those two examples still holds and is the thesis:
+**the format is learnable, the judgement has to be trained.** Protocol compliance
+is a solved problem; semantic correctness is not.
 
 ### 5.5 Throughput on this box
 
@@ -316,38 +327,148 @@ the escape to a local first (`nl = "\\n"`) rather than inlining it.
 
 ---
 
+### 5.9 THE REAL BASELINE (measured, replaces the old 100%/0% claim)
+
+`eval/bench.py`, 50 examples, holdout `werkzeug`, base `MiniCPM5-1B` Q4_K_M
+zero-shot, temperature 0, `max_edits=6`. Repo-disjoint, gold ops from
+`diff_to_edits.build_gold`.
+
+| Metric | Result |
+|---|---|
+| protocol ok | **15/50 — 30.0%** |
+| op type match | **0/50 — 0.0%** |
+| line hit | **0/50 — 0.0%** |
+| exact match | **0/50 — 0.0%** |
+| syntax ok | **0/50 — 0.0%** |
+| no-op patch | 0/50 |
+| route: escalate | 35 (70%) |
+| route: review | 15 (30%) |
+| ladder level | L0=35, L2=15 |
+| tok/s | median 2.2 (grammar-constrained, 2-core box) |
+| wall | 3888 s for 50 examples |
+
+**The old "~100% protocol compliance" figure was an artifact of two
+hand-written examples. The real number is 30%.** Anything that quotes 100% is
+quoting the old bad measurement.
+
+### Why 70% produced nothing — the three failure modes
+
+`eval/diagnose_empty.py` dumps raw generations. Three distinct modes, none of
+which is "answered wrongly":
+
+**1. Degenerate repetition (dominant).** The model latches a token from the
+prompt and loops until `max_tokens`, so the final row is truncated and the
+tolerant parser correctly drops it — yielding zero ops:
+
+```
+{"op":"insert","at": 13, "text": "from ..datastructures.ETag import ETag\nfrom ..http
+import generate_etag, parse_date, _dt_as_utc, IfRange, IfNoneMatch, ETagSet, IfMatch,
+_cookie_unslash_replace, _cookie_unslash_replace, _cookie_unslash_replace, ..."}
+```
+
+The loop text is lifted straight from the file view in the prompt. A 1B base
+model given a grammar that *forces* an edit object has only one fluent move when
+it does not know the task: copy something. This is the majority of the 35 L0s.
+
+**2. Intent echo.** It copies the instruction into the `text` field:
+
+```
+INTENT : Disallow special name with ads
+GOLD   : [('insert', 176, 176), ('replace', 209, 209)]
+RAW    : {"op":"insert","at": 3, "text": "intent-Disallow special name with ads"}
+```
+
+Parses cleanly, routes to L2, and is completely useless. **Protocol compliance
+and usefulness are unrelated**, which is the entire reason the ladder exists.
+
+**3. Empty `<edits></edits>`.** Grammatically valid, semantically nothing.
+
+### The measurement problem this creates
+
+A large share of the benchmark is currently **unanswerable regardless of model
+quality**. `Disallow special name with ads` does not say what to change; the gold
+patch replaces line 209. A perfect model cannot recover that. So the 0% conflates
+two different things:
+
+- the model not knowing the task, and
+- the question not specifying it.
+
+**Do not quote a single number for semantic accuracy until the benchmark is run
+on relabeled intents.** `eval/bench.py --intent data/relabeled.jsonl` exists for
+exactly this and is the comparison that matters. Baseline on vague intents is the
+floor, not the model's real ceiling.
+
+### Benchmark harness notes
+
+- Examples needing more than `--max-edits` ops are skipped and counted (8.9% of
+  the corpus at the default of 6). Including them measures the cap, not the model.
+- Examples over `--max-lines` are excluded (21.8%). The gold ops of an included
+  example are therefore always reachable, so line hit is a fair metric.
+- ~78 s/example wall clock on this box. A 50-example run is over an hour. Do not
+  run it concurrently with the miner (see §5.5).
+
+### 5.10 Windows can lock `python.exe` and the venv shim then fails
+
+Observed after the long mining run: every `.\.venv\Scripts\python.exe` call
+failed with
+
+```
+Unable to create process using '"C:\Users\RA Osiris\AppData\Local\Programs\
+Python\Python312\python.exe" -c "print(1)"'
+```
+
+No Python process was running. The base `python.exe` is held by another process
+that denies `FILE_SHARE_READ` — almost certainly a Defender real-time scan.
+`File.Open(..., Read, ReadWrite)` succeeds while `ReadAllBytes` fails, which is
+the tell.
+
+**Workaround that does not require Administrator.** Copy the binary *into its own
+install directory* (CPython resolves its stdlib from the executable's own folder,
+so copying it elsewhere produces a silent no-output failure), then run it with
+`PYTHONPATH` pointed at the venv's site-packages:
+
+```powershell
+$dir = "C:\Users\RA Osiris\AppData\Local\Programs\Python\Python312"
+$fs  = [System.IO.File]::Open("$dir\python.exe",'Open','Read','ReadWrite')
+$out = [System.IO.File]::Create("$dir\pyshim2.exe")
+$fs.CopyTo($out); $out.Close(); $fs.Close()
+$env:PYTHONPATH = "<repo>\.venv\Lib\site-packages"
+& "$dir\pyshim2.exe" eval\bench.py
+```
+
+Verify with `pyshim2.exe -c "import tree_sitter; print('ok')"` before trusting a
+run. Delete `pyshim2.exe` once the lock clears. The lock usually clears on its own
+within a few minutes.
+
+---
+
 ## 6. Roadmap
 
 Phases 0 and 1 need **no GPU and no API key**. They are the cheap, high-risk
 experiments — do them before spending money.
 
-### Phase 0 — benchmark and real baseline `[IN PROGRESS, NEXT ACTION]`
+### Phase 0 — benchmark and real baseline `[DONE]`
 
-`data/mine.py` is written but **has never been run**. Do this first.
+The miner ran to completion: **5861 examples across 8 repos** (`werkzeug` 1355,
+`starlette` 969, `cli` 912, `anyio` 744, `requests` 710, `typer` 512, `click` 505,
+`itsdangerous` 154). `eval/bench.py` exists and the real baseline is measured —
+see **§5.9**, which supersedes the old claim.
 
-```powershell
-cd <repo>
-.\.venv\Scripts\python.exe data\mine.py --target 2000 --commit-scan 4000
-```
+Intent quality over the full corpus: **82.7% vague**, dominant reason "names no
+code symbol" (341 of 568 at the 687-example checkpoint). Consistent with §5.6.
 
-It clones 8 Python repos, walks their history, and emits `data/mined.jsonl` with
-`(path, before, after, intent, edits, commit, repo)`. Gold ops come from
-`diff_to_edits.build_gold`, so targets are exactly the wire format.
-
-Then:
-- Sanity-check the yield. Commit-message quality is the risk — `intent_from_message`
-  filters noise but real history is still noisy. If yield is poor or intents are
-  low quality, **that is a finding, report it, do not paper over it.**
-- Split train/val by *repo*, not by example, so the model cannot memorise a repo.
-- Build the benchmark runner over the val split.
-- Re-measure the §5.4 baseline on 50+ real examples, not 2 hand-written ones.
-  **Record exact-match, syntax-pass, and route distribution.**
+Remaining in this phase, both blocked on relabeling:
+- Re-run the benchmark with `--intent data/relabeled.jsonl` so the score reflects
+  a model limit rather than an unanswerable question. **This is the number that
+  actually matters.**
+- Calibrate the §4 thresholds against measured route precision.
 
 ### Phase 1 — dataset
 
 **The mined patches are the backbone. The intents are the problem.** See §5.6.
 
-1. Run the miner to build a large pool of ground-truth patches. (Running now.)
+1. ~~Run the miner to build a large pool of ground-truth patches.~~ **Done: 5861
+   examples, 8 repos.**
 2. `data/relabel.py` rewrites every intent in the reverse direction. **This is
    the critical path and it needs the user's API key** (§8). Use a capable
    model — a 1B teacher is not good enough to describe changes accurately, which

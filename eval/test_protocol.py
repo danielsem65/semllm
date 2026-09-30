@@ -12,6 +12,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+# The ladder deliberately degrades to compile() + empty-block scan when
+# tree-sitter is absent (AGENTS.md 5.1). That is correct on-device behaviour, but
+# it means a missing tree-sitter shows up here as a confusing *routing* failure
+# rather than an environment error. Fail loudly and early instead.
+try:
+    import tree_sitter  # noqa: F401
+    import tree_sitter_python  # noqa: F401
+except ImportError as exc:  # pragma: no cover
+    sys.exit(
+        f"ERROR: tree-sitter is not importable ({exc}).\n"
+        "The ladder will silently degrade and the routing tests below will fail\n"
+        "for the wrong reason. Install it, or set PYTHONPATH to the venv's\n"
+        "site-packages if you are running via a copied interpreter shim."
+    )
+
 from semllm.apply import apply_edits  # noqa: E402
 from semllm.grammar import edits_grammar, to_chatml  # noqa: E402
 from semllm.protocol import (  # noqa: E402
