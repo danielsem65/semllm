@@ -1,0 +1,374 @@
+# AGENTS.md — SemLLM
+
+**Read this file first. It is the complete state of the project and the plan for
+finishing it.** If you are a new agent with no other context, everything you need
+to resume is here.
+
+---
+
+## 1. What this is
+
+SemLLM is a Needle-style on-device **coding** model: a small model (~1B) that runs
+entirely on a phone, emits **typed edit operations** instead of code, has its
+output **structurally constrained by a grammar**, and is **verified by deterministic
+code** before anything is applied.
+
+### Vocabulary (use these terms consistently)
+
+| Term | Means |
+|---|---|
+| **the lattice** | The constrained output space defined by the GBNF grammar. A lattice point is a well-formed `<edits>` block. |
+| **chisel op** | One typed edit operation: `insert` / `replace` / `delete`. Never called "an edit" in prose. |
+| **suture** | A patch, ideally minimal and exact. Good patches are sutures; sprawling ones are not. |
+| **the ladder** | The verification ladder (`verify.py`). |
+| **rung L0–L4** | Verification levels, see §4. |
+
+The project name is **SemLLM**. Package is `semllm/`. Repo is
+`github.com/danielsem65/semllm`. Do not rename to any of the alternative names
+that were considered and rejected (Tessera, Lattice, Chisel, Suture) — they exist
+only as the conceptual vocabulary above.
+
+### The thesis, and why it holds
+
+A 1B model asked to *write code* emits plausible garbage. A 1B model asked to
+*emit a typed op against a known numbered file* is competent, because the output
+space collapses from "all of Python" to "one of three op shapes with integer
+line numbers." Grammar-constrained decoding then makes invalid output
+*structurally impossible* rather than statistically rare, and the resulting patch
+is mechanically checkable.
+
+This is borrowed deliberately from Needle, which does the same thing for tool
+calls: never let the model emit a token that cannot be part of a valid answer.
+
+---
+
+## 2. Environment (this machine — read before assuming anything)
+
+| Fact | Value |
+|---|---|
+| OS / shell | Windows, PowerShell 5.1 |
+| CPU | Intel i5-6300U, **2 cores / 4 threads** (2015-era) |
+| RAM | 8 GB |
+| GPU | **None.** Intel HD 520 integrated only. No CUDA. |
+| git | 2.54.0 |
+| gh | 2.97.0, authenticated as **danielsem65** (scopes: `gist, read:org, repo, workflow`) |
+| Python | 3.12.10 at `C:\Users\RA Osiris\AppData\Local\Programs\Python\Python312\python.exe` |
+| venv | `<repo>\.venv\Scripts\python.exe` |
+
+### The network is flaky — this is not optional knowledge
+
+DNS resolution fails intermittently on this machine. It has already destroyed
+one download (a PyPI install) and stalled a 656 MB model download at 303 MB.
+Whenever fetching anything substantial, use:
+
+```powershell
+curl.exe -L -C - --retry 30 --retry-delay 3 --retry-all-errors `
+  --speed-limit 15000 --speed-time 25 -o <dest> <url>
+```
+
+`-C -` resumes, `--speed-limit/--speed-time` aborts stalled connections so the
+retry logic can take over. `Invoke-WebRequest` silently hangs on a stall; do not
+use it for big files. Re-run the command until the size matches the
+`Content-Length` from a `HEAD` request.
+
+### This machine cannot train the model
+
+No GPU, 8 GB RAM. LoRA on a 1B model is impossible here — expect roughly 1 tok/s
+if it launches at all. **Training must happen on a rented GPU or a hosted
+fine-tune service.** That is the one wall GitHub does not remove (see §8).
+
+This box is still perfectly good for: inference validation, protocol work, the
+miner, the benchmark, and CI.
+
+### Not in git (must be re-fetched)
+
+`bin/` and `.models/` are gitignored.
+
+```powershell
+# llama.cpp b11270, CPU x64 (needed to run anything)
+curl.exe -L --retry 20 --retry-all-errors -o out\llama.zip `
+  https://github.com/ggml-org/llama.cpp/releases/download/b11270/llama-b11270-bin-win-cpu-x64.zip
+Expand-Archive out\llama.zip bin -Force
+
+# base model, 656.2 MB
+# NOTE: this is a third-party GGUF. The official one is openbmb/MiniCPM5-1B-GGUF.
+# Prefer switching to the official repo before doing anything that matters.
+curl.exe -L -C - --retry 30 --retry-delay 3 --retry-all-errors `
+  --speed-limit 15000 --speed-time 25 -o .models\minicpm5-1b-Q4_K_M.gguf `
+  "https://huggingface.co/Abiray/MiniCPM5-1B-GGUF/resolve/main/minicpm5-1b-Q4_K_M.gguf?download=true"
+```
+
+---
+
+## 3. Files, and what each one does
+
+```
+semllm/
+  protocol.py       Edit dataclass, parse_edits, format_edits, validate,
+                    with_line_numbers, strip_line_numbers.
+                    The wire format is defined here. Read the module docstring
+                    before changing anything — the grammar depends on it.
+  apply.py          apply_edits (bottom-up so line numbers stay valid),
+                    unified diff generation, gold_diff.
+  verify.py         THE LADDER. syntax_report, _empty_blocks, Verdict + routing.
+                    See §4 and the tree-sitter trap in §5.
+  grammar.py        edits_grammar() -> GBNF. EDIT_SYSTEM. to_chatml().
+  engine.py         LlamaServer (HTTP client) + ServerHandle (spawns llama-server).
+  prompts.py        EditTask, render(). Numbered file view + intent.
+  diff_to_edits.py  opcodes_to_edits, build_gold, intent_from_message.
+                    Converts a before/after pair into ground-truth chisel ops.
+                    Used by BOTH the miner and the benchmark, which is deliberate.
+  gguf_meta.py      Minimal GGUF metadata reader. Used to recover
+                    tokenizer.chat_template without a dependency.
+
+eval/
+  test_protocol.py  29 assertions, all passing, no model needed. RUN THIS FIRST.
+  smoke.py          End-to-end: engine -> grammar -> parse -> apply -> verify.
+
+data/
+  mine.py           Git-history miner. NOT YET RUN — see §6.
+```
+
+---
+
+## 4. The wire format and the ladder
+
+### Wire format
+
+One chisel op per physical line. Newlines inside `text` are escaped as `\n`,
+which is what makes the GBNF tractable.
+
+```
+<edits>
+{"op":"insert","at":12,"text":"x = 1\ny = 2"}
+{"op":"replace","start":42,"end":43,"text":"..."}
+{"op":"delete","start":7,"end":9}
+</edits>
+```
+
+Line numbers are **1-based and inclusive**. `insert` places text immediately
+*before* `at`. `replace`/`delete` cover the inclusive range `start..end`.
+Each op has a **fixed key set** — the grammar depends on this.
+
+`parse_edits` is deliberately tolerant: it survives markdown fences, a missing
+close tag, a truncated final row, single quotes, trailing commas. Dropping the
+truncated trailing row is correct, not a bug.
+
+### The ladder
+
+| Rung | Check | Cost |
+|---|---|---|
+| L0 | output conforms to the protocol | free |
+| L1 | line ranges in bounds, non-overlapping, non-degenerate | free |
+| L2 | patch applied | free |
+| L3 | patch is not a no-op, change is proportionate | free |
+| L4 | patched file still parses (`compile()` + tree-sitter + empty-block scan) | free |
+
+Routing: `L4 & score>=0.80 -> auto_apply`; `L3 & >=0.55 -> confirm`;
+`L1+ -> review`; else `escalate`. Thresholds are **provisional and uncalibrated**
+— see §6 Phase 4.
+
+---
+
+## 5. Findings that are easy to get wrong
+
+Read these before "fixing" anything. Each cost real time to find.
+
+### 5.1 tree-sitter is NOT a sufficient syntax gate
+
+Given a patch that displaces a function body:
+
+```python
+def verify_password(password: str, digest: str) -> bool:
+def hash_password(password: str) -> str:
+    return hashlib.sha256(...).hexdigest()
+
+    return hash_password(password) == digest
+```
+
+tree-sitter **reports `has_error == False`**. It emits an *empty* `block` node
+for the first function and a well-formed second one. It does not produce an
+ERROR node.
+
+This is dangerous: an early version of the ladder routed this broken patch to
+`auto_apply`. Fix now in `verify.syntax_report`:
+
+1. `compile(source, "<patched>", "exec")` — authoritative for Python, and is
+   available in the training/eval pipeline.
+2. tree-sitter `has_error` — catches gross breakage.
+3. `_empty_blocks()` — explicit scan for `block` / `class_body` nodes with no
+   named children. This is what catches the displaced-body case.
+
+On-device (no CPython), the gate degrades to 2 + 3. That is acceptable and is
+documented in the code, but do not claim on-device parity with `compile()`.
+
+### 5.2 MiniCPM5-1B defaults to thinking mode and will eat your whole budget
+
+Unconstrained, it opens a `<think>` block and burns every token on reasoning.
+Observed: `max_tokens=8` returned empty content with `finish_reason=length`.
+
+Always pass:
+
+```json
+"chat_template_kwargs": {"enable_thinking": false}
+```
+
+to `llama-server`'s `/v1/chat/completions`. This emits `<think>\n\n</think>\n\n`
+per the GGUF's own template and yields clean direct output. Verified working.
+
+The template is recoverable from the GGUF at `tokenizer.chat_template` via
+`python -m semllm.gguf_meta <model.gguf> tokenizer.chat_template`.
+
+### 5.3 Use `llama-server`, not `llama-cli`, for anything iterative
+
+`llama-cli` reloads the 656 MB model per invocation (~40 s of the observed 44.8 s
+wall clock). For a benchmark loop, start one `llama-server` and keep it up.
+`LlamaServer` is the client; `ServerHandle` spawns and reaps it.
+
+### 5.4 Grammar-constrained decoding works, and that is the good news
+
+Zero-shot, with `edits_grammar()` active, the base model produced perfectly
+formed output every time — valid JSON, one op per line, correct escaping.
+
+**Protocol compliance: ~100%. Semantic correctness: 0%.**
+
+Observed failures on the two smoke tasks: inserted a whole function at the wrong
+line instead of editing the signature; inserted a return statement in the wrong
+place instead of replacing a comparison. The format is learnable. The *judgement*
+is what has to be trained. **This is the single most important number in the
+project** — it is the entire justification for the data pipeline.
+
+### 5.5 Throughput on this box
+
+4 threads, 656 MB Q4_K_M: ~19 tok/s prefill, ~15 tok/s raw generation, ~5–10
+tok/s with a grammar active on structured output. Good enough to iterate against.
+
+---
+
+## 6. Roadmap
+
+Phases 0 and 1 need **no GPU and no API key**. They are the cheap, high-risk
+experiments — do them before spending money.
+
+### Phase 0 — benchmark and real baseline `[IN PROGRESS, NEXT ACTION]`
+
+`data/mine.py` is written but **has never been run**. Do this first.
+
+```powershell
+cd <repo>
+.\.venv\Scripts\python.exe data\mine.py --target 2000 --commit-scan 4000
+```
+
+It clones 8 Python repos, walks their history, and emits `data/mined.jsonl` with
+`(path, before, after, intent, edits, commit, repo)`. Gold ops come from
+`diff_to_edits.build_gold`, so targets are exactly the wire format.
+
+Then:
+- Sanity-check the yield. Commit-message quality is the risk — `intent_from_message`
+  filters noise but real history is still noisy. If yield is poor or intents are
+  low quality, **that is a finding, report it, do not paper over it.**
+- Split train/val by *repo*, not by example, so the model cannot memorise a repo.
+- Build the benchmark runner over the val split.
+- Re-measure the §5.4 baseline on 50+ real examples, not 2 hand-written ones.
+  **Record exact-match, syntax-pass, and route distribution.**
+
+### Phase 1 — dataset
+
+- Mined examples are the backbone. They are free and ground-truth.
+- Synthetic data (frontier API) fills gaps: intents that are vague in the wild,
+  multi-op edits, refactors that commits do not show. **Needs the user's API key
+  (§8).**
+- High-value idea not yet started: use the API to *rewrite* mined commit messages
+  into clean second-person imperatives ("add retries to fetch_user" rather than
+  "fix the fetch thing again"). Cheap, and likely the single biggest quality win
+  in the whole dataset.
+
+### Phase 2 — LoRA SFT `[NEEDS GPU]`
+
+Tune on the mined + synthetic set. The repo is a plain
+`LlamaForCausalLM`, so TRL + PEFT work with no custom code. Two-stage: teach the
+format first, then quality. Watch for the classic failure — perfect training
+loss, no generalisation, because the intents are too uniform. Vary phrasing.
+
+### Phase 3 — constrained decoding tuning
+
+- Tune `max_edits` and line-number digit limits in the grammar.
+- Consider generating `text` unconstrained-but-escape-validated (current design)
+  vs. a code-aware grammar per language. Current design is the pragmatic choice;
+  do not switch without evidence.
+
+### Phase 4 — confidence and routing `[the real product]`
+
+The ladder routes on deterministic checks. Those catch *breakage*, not
+*wrongness* — a patch can be syntactically perfect and semantically useless. This
+phase adds a learned head predicting "will this be correct?", and calibrates the
+§4 thresholds against measured precision. **This is what turns a demo into
+something shippable**, and it is the phase where the Needle analogy pays off
+most directly.
+
+### Phase 5 — autocomplete / FIM
+
+Separate specialization on the same base. Reuses the ladder. Do not attempt
+before edits work.
+
+### Phase 6 — agentic loop
+
+Highest ceiling, least reliable at 1B. Strong recommendation: build it as
+**propose-locally, escalate-to-cloud** rather than a fully local agent. A 1B model
+that loops, hallucinates file paths, and drains a battery is worse than no agent.
+
+### Deferred, correctly
+
+- **Mobile NPU is a v3+ problem.** The Gemma-4-on-Snapdragon post is the
+  cautionary tale: 2 GB context-binary ceiling forced splitting into 5 sub-models,
+  and FP16 matmul on mobile NPUs measured up to **159x slower than CPU INT8**.
+  Ship v1 on llama.cpp + GGUF Q4_K_M over CPU/GPU. Note that llama.cpp publishes
+  `llama-b11270-bin-android-arm64.tar.gz` and an `android-arm64-snapdragon` build
+  when you get there.
+- **1B vs 2B.** 1B (1.08B params, 679M non-embedding, 24 layers) is the working
+  base. MiniCPM5-2B exists and is stronger. Do not switch without the Phase 0
+  baseline in hand.
+
+---
+
+## 7. Conventions
+
+- `cd` into the repo via the `workdir` parameter; do not `Set-Location` inline.
+- Paths contain a space (`RA Osiris`) — always quote.
+- Python: `.venv\Scripts\python.exe`, always absolute or from repo root.
+- Run `eval/test_protocol.py` before claiming anything works. It is fast and it
+  catches protocol regressions that the model path hides.
+- Commit often, push often. Messages explain *why* a decision was made, not what
+  changed.
+- If a phase result is disappointing, **write the number down in this file**.
+  Negative results are the most valuable thing in the repo.
+
+---
+
+## 8. Blocked on the user — cannot proceed without these
+
+These are the only two things standing between the current state and a trained
+model. Both require the human.
+
+1. **Frontier API key** for synthetic data and intent rewriting (Phase 1+).
+2. **A GPU** for LoRA (Phase 2+). ~$10–30 for a run of this size. GitHub Actions
+   is CPU-only; Codespaces has no GPU tier. This cannot be worked around.
+
+Also worth confirming when convenient: whether 1B is the right size to ship, or
+whether 2B fits the target phone.
+
+---
+
+## 9. Handoff checklist
+
+If you are resuming this cold:
+
+1. Read §2. Confirm Python, venv, `bin/`, and the model exist; re-fetch if not.
+2. Run `eval/test_protocol.py`. If it fails, something in the protocol broke —
+   fix that before anything else.
+3. Start a server: `bin\llama-server.exe -m .models\minicpm5-1b-Q4_K_M.gguf -t 4 -c 4096 -np 1`
+4. Run `eval/smoke.py` to confirm the full loop still works end to end.
+5. Go to §6 Phase 0. Run the miner. **Measure the real baseline.**
+
+Do not skip to training. The baseline in §5.4 is from two hand-written examples
+and is not a real measurement yet.
