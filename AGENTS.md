@@ -307,8 +307,14 @@ Implemented in `data/relabel.py`. Benefits:
 - **It fixes exactly the 92%** while leaving the good 8% alone or improving them.
 
 The endpoint is any OpenAI-compatible `/v1/chat/completions`, so the pipeline can
-be tested against a local `llama-server` before an API key exists. (A 1B local
-teacher is too weak to actually relabel, but it proves the plumbing.)
+be tested against a local `llama-server` before an API key exists.
+
+**`--base-url` is the API root *including* `/v1`** (`https://api.openai.com/v1`,
+`http://127.0.0.1:8080/v1`). The client appends only `/chat/completions`. An early
+version appended `/v1/chat/completions` to a base that already ended in `/v1`,
+giving a 404 on `/v1/v1/chat/completions`. This failed against the local server and
+would have failed identically against a paid API. It is why the relabeler now
+tallies drop reasons and warns when most examples are rejected.
 
 ### 5.8 This codebase must stay Python 3.11-compatible
 
@@ -407,7 +413,26 @@ floor, not the model's real ceiling.
 - ~78 s/example wall clock on this box. A 50-example run is over an hour. Do not
   run it concurrently with the miner (see §5.5).
 
-### 5.10 Windows can lock `python.exe` and the venv shim then fails
+### 5.10 Validated: the relabeler plumbing works, the local teacher does not
+
+Ran end-to-end against local `llama-server` with `MiniCPM5-1B` as teacher. All six
+examples came back as the literal string `NONE`, which `clean_instruction`
+correctly rejects:
+
+```
+kept 0, dropped 6
+drop reasons:
+       6  rejected-by-clean_instruction
+```
+
+So request construction, auth header, thinking-mode suppression, response parsing,
+validation, resume keys and output writing are all confirmed working end to end.
+**A 1B model is not a usable teacher here.** That is a different problem from being
+unable to *write* code — the task is *describing* a change accurately, and that
+needs a far stronger model. Use `data/trace_relabel.py` to inspect one raw reply
+against any endpoint before committing to a large paid run.
+
+### 5.11 Windows can lock `python.exe` and the venv shim then fails
 
 Observed after the long mining run: every `.\.venv\Scripts\python.exe` call
 failed with

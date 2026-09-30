@@ -124,7 +124,11 @@ class Teacher:
             # empty content. See AGENTS.md 5.2.
             "chat_template_kwargs": {"enable_thinking": False},
         }
-        out = self._post("/v1/chat/completions", payload)
+        # base_url is the OpenAI-compatible API root including /v1 (that is what
+        # callers pass, e.g. https://api.openai.com/v1), so the path here must
+        # NOT repeat the /v1 prefix. Doing so produced a 404 on
+        # /v1/v1/chat/completions.
+        out = self._post("/chat/completions", payload)
         text = (out["choices"][0]["message"].get("content") or "").strip()
         return clean_instruction(text)
 
@@ -154,21 +158,27 @@ def clean_instruction(text: str) -> str:
     return t
 
 
-def relabel_one(rec: dict, teacher: Teacher) -> dict | None:
+def relabel_one(rec: dict, teacher: Teacher) -> tuple[dict | None, str]:
+    """Relabel one mined example. Returns (record_or_None, reason_if_dropped).
+
+    The reason is returned rather than logged per-record because a run against a
+    real API endpoint is long and resumable; a final tally of why examples were
+    dropped is what tells you whether the teacher or the validator is at fault.
+    """
     diff = compact_diff(rec["before"], rec["after"], rec["path"])
     if not diff.strip():
-        return None
+        return None, "empty-diff"
     try:
         intent = teacher.instruct(rec["path"], rec["before"], rec["after"])
-    except RuntimeError:
-        return None
+    except RuntimeError as exc:
+        return None, f"teacher-failed: {exc}"
     if not intent:
-        return None
+        return None, "rejected-by-clean_instruction"
     out = dict(rec)
     out["intent_mined"] = rec["intent"]
     out["intent"] = intent
     out["intent_source"] = "teacher"
-    return out
+    return out, ""
 
 
 def main() -> int:
@@ -210,16 +220,19 @@ def main() -> int:
     teacher = Teacher(args.base_url.rstrip("/"), args.model, args.api_key)
     kept = 0
     dropped = 0
+    reasons: dict[str, int] = {}
     with out.open("a" if args.resume else "w", encoding="utf-8") as sink:
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             futures = {pool.submit(relabel_one, r, teacher): r for r in todo}
             for i, fut in enumerate(as_completed(futures), 1):
                 try:
-                    rec = fut.result()
-                except Exception:
-                    rec = None
+                    rec, reason = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    rec, reason = None, f"unexpected: {type(exc).__name__}: {exc}"
                 if rec is None:
                     dropped += 1
+                    key = reason.split(":", 1)[0]
+                    reasons[key] = reasons.get(key, 0) + 1
                 else:
                     sink.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     kept += 1
@@ -227,6 +240,17 @@ def main() -> int:
                     sink.flush()
                     print(f"  {i}/{len(todo)} kept={kept} dropped={dropped}", flush=True)
     print(f"kept {kept}, dropped {dropped}, wrote {out}")
+    if reasons:
+        print("drop reasons:")
+        for k, v in sorted(reasons.items(), key=lambda kv: -kv[1]):
+            print(f"  {v:6}  {k}")
+        if reasons.get("rejected-by-clean_instruction", 0) > len(todo) * 0.5:
+            print(
+                "\nWARNING: most examples were rejected by clean_instruction.\n"
+                "The teacher is answering but not in the required form (one imperative\n"
+                "sentence). Either the endpoint is a weak model or the system prompt is\n"
+                "not being honoured. Check one raw reply with data/trace_relabel.py."
+            )
     return 0
 
 
