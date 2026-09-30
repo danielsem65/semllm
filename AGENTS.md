@@ -54,6 +54,15 @@ calls: never let the model emit a token that cannot be part of a valid answer.
 | gh | 2.97.0, authenticated as **danielsem65** (scopes: `gist, read:org, repo, workflow`) |
 | Python | 3.12.10 at `C:\Users\RA Osiris\AppData\Local\Programs\Python\Python312\python.exe` |
 | venv | `<repo>\.venv\Scripts\python.exe` |
+| Node (optional) | portable **v22.23.2** + npm 10.9.8 at `C:\Users\RA Osiris\Downloads\portable-node`. `. .\env.ps1` puts it on PATH for the session. **Not needed by SemLLM** — nothing in the repo is JavaScript. Useful only as a runtime that is independent of the Python install when it is locked (see §5.11), or for JS-based tooling. |
+
+### When Python is locked, Node is not
+
+§5.11 describes a failure where every `python.exe` invocation dies because the
+binary is held by another process. Node is a completely separate install and
+keeps working, so it is a usable scratch runtime for poking at data files even
+though the project itself is pure Python. `node -e` is enough to inspect
+`data/mined.jsonl` line counts or field shapes when the venv is unusable.
 
 ### The network is flaky — this is not optional knowledge
 
