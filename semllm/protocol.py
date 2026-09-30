@@ -15,7 +15,7 @@ Wire format
 
 Each op has a fixed key set. Newlines inside ``text`` are escaped as ``\\n`` so
 that one edit occupies exactly one physical line, which is what makes the GBNF
-grammar in :mod:`needlecode.grammar` tractable.
+grammar in :mod:`semllm.grammar` tractable.
 
 Line numbers are 1-based and inclusive, matching how files are displayed to
 humans and to the model.

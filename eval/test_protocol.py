@@ -12,16 +12,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from needlecode.apply import apply_edits  # noqa: E402
-from needlecode.grammar import edits_grammar, to_chatml  # noqa: E402
-from needlecode.protocol import (  # noqa: E402
+from semllm.apply import apply_edits  # noqa: E402
+from semllm.grammar import edits_grammar, to_chatml  # noqa: E402
+from semllm.protocol import (  # noqa: E402
     Edit,
     format_edits,
     parse_edits,
     validate,
     with_line_numbers,
 )
-from needlecode.verify import syntax_report, verify_output  # noqa: E402
+from semllm.verify import syntax_report, verify_output  # noqa: E402
 
 FAILS: list[str] = []
 

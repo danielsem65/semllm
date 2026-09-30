@@ -12,10 +12,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from needlecode.engine import LlamaServer  # noqa: E402
-from needlecode.grammar import EDIT_SYSTEM, edits_grammar  # noqa: E402
-from needlecode.prompts import EditTask  # noqa: E402
-from needlecode.verify import verify_output  # noqa: E402
+from semllm.engine import LlamaServer  # noqa: E402
+from semllm.grammar import EDIT_SYSTEM, edits_grammar  # noqa: E402
+from semllm.prompts import EditTask  # noqa: E402
+from semllm.verify import verify_output  # noqa: E402
 
 SOURCE = '''import hashlib
 
