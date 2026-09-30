@@ -109,7 +109,7 @@ class Teacher:
         raise RuntimeError(f"teacher failed: {last}")
 
     def instruct(self, path: str, before: str, after: str) -> str:
-        diff = compact_diff(before, after, path)
+        diff = compact_diff(path=path, before=before, after=after)
         payload = {
             "model": self.model,
             "messages": [
@@ -118,6 +118,11 @@ class Teacher:
             ],
             "max_tokens": 48,
             "temperature": self.temperature,
+            # Harmless for OpenAI-compatible providers that ignore it, essential
+            # for a local llama-server teacher: MiniCPM5-1B otherwise opens a
+            # <think> block and spends all 48 tokens on reasoning, returning
+            # empty content. See AGENTS.md 5.2.
+            "chat_template_kwargs": {"enable_thinking": False},
         }
         out = self._post("/v1/chat/completions", payload)
         text = (out["choices"][0]["message"].get("content") or "").strip()
